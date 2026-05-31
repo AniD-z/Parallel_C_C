@@ -1,0 +1,31 @@
+# Compiled binaries
+bench
+cp_bench
+
+# Assembly dumps
+bench.s
+cp_avx2.s
+
+# Performance counter dumps
+perf_4threads.txt
+perf_cp.txt
+
+# Per-part draft notes (combined into report.tex)
+part_a.md
+part_b.md
+part_c.md
+
+# LaTeX auxiliary files
+*.aux
+*.log
+*.out
+*.toc
+*.synctex.gz
+*.fls
+*.fdb_latexmk
+
+# Editor / OS
+.vscode/
+.idea/
+*.swp
+.DS_Store

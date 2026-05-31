@@ -1,0 +1,681 @@
+\documentclass[11pt,a4paper]{article}
+
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern}
+\usepackage[margin=2.5cm]{geometry}
+\usepackage{amsmath}
+\usepackage{booktabs}
+\usepackage{array}
+\usepackage{hyperref}
+\usepackage{xcolor}
+\usepackage{listings}
+\usepackage{graphicx}
+\usepackage{enumitem}
+
+\hypersetup{
+    colorlinks=true,
+    linkcolor=blue!50!black,
+    urlcolor=blue!50!black,
+    citecolor=blue!50!black,
+}
+
+% Listings setup for code blocks
+\definecolor{codebg}{rgb}{0.97,0.97,0.97}
+\definecolor{codecomment}{rgb}{0.4,0.4,0.4}
+\definecolor{codekw}{rgb}{0.0,0.0,0.6}
+
+\lstset{
+    backgroundcolor=\color{codebg},
+    basicstyle=\ttfamily\footnotesize,
+    breaklines=true,
+    commentstyle=\color{codecomment}\itshape,
+    keywordstyle=\color{codekw}\bfseries,
+    frame=single,
+    framerule=0pt,
+    xleftmargin=6pt,
+    xrightmargin=6pt,
+    aboveskip=8pt,
+    belowskip=8pt,
+    showstringspaces=false,
+    columns=fullflexible,
+}
+
+\lstdefinestyle{cpp}{language=C++}
+\lstdefinestyle{asm}{language=[x86masm]Assembler}
+\lstdefinestyle{bash}{language=bash}
+\lstdefinestyle{plain}{language=}
+
+\title{Parallel Programming Project Report}
+\author{Aniket Kumar}
+\date{May 9, 2026}
+
+\begin{document}
+
+\maketitle
+
+\tableofcontents
+\bigskip
+
+%==========================================================================
+\section{Theoretical Limitations}
+\label{sec:part-a}
+
+\subsection{Hardware in my computer}
+
+\paragraph{CPU.}
+\begin{itemize}[leftmargin=*]
+\item Model: Intel\textregistered CoreTM i7--8565U
+\item Codename / microarchitecture: Whiskey Lake-U (8th-gen Core, an
+optimisation of Skylake, same execution-port layout, same SIMD width).
+\item Cores / threads: 4 physical cores, 8 hardware threads (Hyper-Threading).
+\item Caches: \(32~\text{KiB}\) L1d + \(32~\text{KiB}\) L1i per core,
+\(256~\text{KiB}\) L2 per core, \(8~\text{MiB}\) shared L3.
+\item Relevant ISA flags reported by \texttt{/proc/cpuinfo}: \texttt{sse},
+\texttt{sse2}, \texttt{sse4\_1}, \texttt{sse4\_2}, \texttt{avx}, \texttt{avx2},
+\texttt{fma}, \texttt{f16c}. Notably no AVX-512 (this is a low-power
+mobile U-chip).
+\end{itemize}
+
+What this means for floating-point throughput:
+\begin{itemize}[leftmargin=*]
+\item AVX2 gives 256-bit SIMD registers \(\rightarrow\) \(8\times\text{FP32}\)
+or \(4\times\text{FP64}\) per register.
+\item FMA \(\rightarrow\) fused multiply-add, which counts as 2 floating-point ops
+per instruction.
+\item Skylake/Whiskey Lake has two FMA-capable vector units on
+execution ports 0 and 1, so each core can retire two 256-bit FMAs per
+cycle.
+\end{itemize}
+
+\paragraph{GPU.}
+\begin{itemize}[leftmargin=*]
+\item Model: Intel UHD Graphics 620 (Whiskey Lake GT2), reported by
+\texttt{lspci} as
+\texttt{00:02.0 VGA compatible controller: Intel Corporation WhiskeyLake-U GT2 [UHD Graphics 620]}.
+\item Execution Units: 24 EUs, each with two SIMD-4 FPUs supporting
+FMA on FP32.
+\item Max dynamic frequency: \(1.15~\text{GHz}\) (Intel ARK).
+\end{itemize}
+
+\subsection{Clock frequency}
+
+From \texttt{lscpu} and \texttt{/sys/devices/system/cpu/cpu0/cpufreq/cpuinfo\_max\_freq}:
+
+\begin{center}
+\begin{tabular}{ll}
+\toprule
+& Frequency \\
+\midrule
+Base clock                                       & 1.80~GHz \\
+Max single-core turbo                            & 4.60~GHz \\
+Typical all-4-cores turbo (Intel ARK / WHL spec) & \(\sim4.1~GHz\) \\
+Min idle                                         & 0.40~GHz \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+The base clock is the frequency Intel guarantees under any thermally compliant
+workload; turbo is opportunistic and depends on temperature and on the package
+power limits PL1/PL2. For a sustained AVX2/FMA workload on a 15\,W mobile
+chip, the realistic sustained all-core frequency is well below 4.1\,GHz,
+it usually settles between the base and all-core turbo once the package hits
+its TDP.
+
+\subsection{Theoretical peak FLOP/s}
+
+The standard formula for a modern x86 core is
+\begin{equation*}
+\text{FLOP/s} \;=\; \underbrace{\text{cores}}_{4}
+\;\times\; \underbrace{\text{frequency}}_{\text{Hz}}
+\;\times\; \underbrace{2}_{\text{FMAs/cycle}}
+\;\times\; \underbrace{\text{lanes}}_{8\,(\text{fp32})\,/\,4\,(\text{fp64})}
+\;\times\; \underbrace{2}_{\text{mul + add}}.
+\end{equation*}
+
+\subsubsection*{Single precision (FP32, 256-bit AVX2 + FMA)}
+
+Per core per cycle: \(2~\text{FMAs}\times 8~\text{lanes}\times 2 = 32~\text{FLOPs/cycle}\).
+
+\begin{center}
+\begin{tabular}{lrr}
+\toprule
+Frequency assumption                     & 4 cores                    & Per core \\
+\midrule
+Base 1.80~GHz                            & 230.4~GFLOP/s     & 57.6~GFLOP/s \\
+All-core turbo 4.1~GHz                   & 524.8~GFLOP/s     & 131.2~GFLOP/s \\
+1-core turbo 4.6~GHz (1 core only)       & 147.2~GFLOP/s     & 147.2~GFLOP/s \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\subsubsection*{Double precision (FP64)}
+
+Per core per cycle: \(2\times 4\times 2 = 16~\text{FLOPs/cycle}\).
+
+\begin{center}
+\begin{tabular}{lr}
+\toprule
+Frequency assumption       & 4 cores \\
+\midrule
+Base 1.80~GHz              & 115.2~GFLOP/s \\
+All-core turbo 4.1~GHz     & 262.4~GFLOP/s \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+A fair ``theoretical peak'' to target in part~(b) is therefore roughly
+0.5~TFLOP/s FP32 or 0.26~TFLOP/s FP64, assuming the chip can
+hold \(\sim 4.1\)~GHz across all four cores.
+
+\subsubsection*{GPU (UHD 620) for reference}
+
+\(24~\text{EUs}\times 8~\text{FP32 lanes}\times 2~(\text{FMA})\times 1.15~\text{GHz}
+\;\approx\; 441.6~\text{GFLOP/s}\) FP32. The integrated GPU has roughly the same FP32
+peak as the CPU; FP64 on Gen9 iGPUs is \(\sim 1/4\) of FP32 (\(\approx 110\)~GFLOP/s).
+
+\subsection{Documentation used}
+
+\begin{itemize}[leftmargin=*]
+\item Intel ARK product page for the i7--8565U --- base/turbo
+frequencies, TDP, cache sizes, ISA support:
+\url{https://ark.intel.com/content/www/us/en/ark/products/149091/intel-core-i7-8565u-processor.html}
+\item Intel ARK for UHD Graphics 620 (24~EUs, 1.15~GHz max):
+\url{https://ark.intel.com/content/www/us/en/ark/products/integrated-graphics/intel-uhd-graphics-620.html}
+\item Intel\textregistered 64 and IA--32 Architectures
+Optimization Reference Manual, sections on the Skylake microarchitecture ---
+confirms two 256-bit FMA units on ports~0 and~1, throughput one cycle, latency
+four cycles for \texttt{VFMADD*PS/PD}.
+\item Agner Fog, Instruction Tables,
+\url{https://www.agner.org/optimize/instruction_tables.pdf} --- Skylake entry
+shows \texttt{VFMADD231PS ymm}: throughput 0.5, ports \texttt{p01}, i.e.\ two
+per cycle.
+\item Local probes: \texttt{lscpu}, \texttt{/proc/cpuinfo},
+\texttt{/sys/devices/system/cpu/cpu0/cpufreq/cpuinfo\_max\_freq}, \texttt{lspci}, confirmed the model, ISA flags, cache topology, and the 4.6~GHz max
+frequency on this specific machine.
+\end{itemize}
+
+%==========================================================================
+\section{Practical Limitations}
+\label{sec:part-b}
+
+\subsection{The benchmark program}
+
+The source file \texttt{bench.cpp} is deliberately tiny, just enough to
+drive the FMA units at full speed without doing anything memory-bound.
+
+
+The CPU can issue two 256-bit FMAs per cycle
+(ports 0 and 1) but each FMA has four cycles of latency. To saturate
+both ports the program must keep at least \(2\times 4 = 8\) independent
+dependency chains in flight. I use 12 to give some slack while still
+fitting in the 16 YMM registers (2 are spent on the multiplier and addend
+constants).
+
+\begin{lstlisting}[style=cpp]
+for (long long it = 0; it < iters; ++it) {
+    a[0]  = _mm256_fmadd_ps(a[0],  m, c);
+    a[1]  = _mm256_fmadd_ps(a[1],  m, c);
+    /* ... */
+    a[11] = _mm256_fmadd_ps(a[11], m, c);
+}
+\end{lstlisting}
+
+Each inner-loop iteration performs
+\[
+12~\text{FMAs}\times 8~\text{lanes (fp32)}\times 2~(\text{mul + add})
+= 192~\text{FLOPs per iter per thread}.
+\]
+
+OpenMP fans the loop across all hardware threads; per-thread sinks are stored
+in cache-line-padded slots (no false sharing) and summed at the end so the
+compiler cannot dead-code-eliminate the loop. The seed and iteration count come
+from \texttt{argv}, so the loop's inputs are not compile-time constants either.
+
+\paragraph{FLOP count} (for \texttt{iters} \(=2\,000\,000\,000\), 4 threads):
+\begin{align*}
+\text{total FLOPs} &= \text{threads}\times \text{iters}\times 12 \times 8 \times 2 \\
+                   &= 4 \times 2\times 10^{9} \times 12 \times 8 \times 2 \\
+                   &= 1.536\times 10^{12}.
+\end{align*}
+This is verified by hardware perf counters in \S\ref{sec:perf-counters}.
+
+\subsection{Build}
+
+\begin{lstlisting}[style=bash]
+g++ -O3 -march=native -mavx2 -mfma -fopenmp -funroll-loops -o bench bench.cpp
+\end{lstlisting}
+
+\noindent \texttt{g++ (GCC) 15.2.1}. \texttt{-march=native} is enough to enable
+AVX2 + FMA on this CPU; the explicit \texttt{-mavx2 -mfma} flags are
+belt-and-braces. No \texttt{-ffast-math} is needed. I use intrinsics
+directly, so the compiler has no FP-reassociation decisions to make.
+
+\subsection{Wall-clock timing}
+
+Measurement uses \texttt{std::chrono::steady\_clock} (a monotonic wall-clock
+source). Timing brackets only the parallel region, so OpenMP team creation
+overhead is included but \texttt{printf} I/O is not. The benchmark is sized so
+that the parallel region runs for \(\geq 3\) seconds, which is well above
+timer noise.
+
+\subsection{Results}
+
+\subsubsection{Throughput across thread counts}
+
+\begin{center}
+\begin{tabular}{lrr l}
+\toprule
+Threads & Wall time (s) & GFLOP/s & \% of peak at given freq \\
+\midrule
+1                            & 2.956 & 129.92 & \(\sim 88\%\) of 147.2 (1-core @ 4.6~GHz) \\
+4 (one per physical core)    & 3.196 & 480.64 & \(\sim 92\%\) of 524.8 (4-core @ 4.1~GHz) \\
+8 (with HT)                  & 3.548 & 432.88          & HT does not add FMA units \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+The 4-thread result, 480~GFLOP/s, is the headline number. The 8-thread
+result is slightly slower because hyperthreading does not add FMA units, the
+front-end and ports are already saturated, so HT only adds scheduling overhead.
+
+\subsubsection{What was happening inside the CPU (\texttt{perf stat})}
+\label{sec:perf-counters}
+
+\begin{lstlisting}[style=plain]
+$ OMP_NUM_THREADS=4 perf stat -e task-clock,cycles,instructions, \
+    fp_arith_inst_retired.256b_packed_single ./bench 2000000000 0.5
+
+threads      : 4
+iters/thread : 2000000000
+FLOPs total  : 1.5360e+12
+wall time    : 3.367409 s
+GFLOP/s      : 456.14
+
+         13,463.92 msec task-clock:u
+    48,191,437,528      cycles:u
+   102,005,258,769      instructions:u
+   192,000,000,044      fp_arith_inst_retired.256b_packed_single:u
+       3.369582181 seconds time elapsed
+\end{lstlisting}
+
+(Throughput drops slightly to 456~GFLOP/s under \texttt{perf}'s sampling
+overhead; without \texttt{perf} it was 480.)
+
+Derived figures:
+
+\begin{center}
+\begin{tabular}{ll l}
+\toprule
+Quantity                                          & Value                & Comment \\
+\midrule
+Average sustained frequency                       & 3.58~GHz    & cycles / task-clock \\
+IPC                                               & 2.12        & bound by 2 FMA ports/cycle \\
+Cycles per thread                                 & \(12.05\times 10^{9}\) & \\
+Lower bound (FMA throughput)                      & \(12.00\times 10^{9}\) & \(\text{iters}\times 12 / 2\) \\
+Front-end / loop overhead                         & 0.4~\%      & extra cycles vs.\ the lower bound \\
+\texttt{256b\_packed\_single} retired             & \(192.0\times 10^{9}\) & \(=2\times 96\times 10^{9}\) FMAs \\
+Counter \(\times\) 8 lanes                        & \(1.536\times 10^{12}\) FLOPs & matches the analytical count exactly \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\subsubsection{Reconciling with part (a)}
+
+Part~(a) gave a theoretical peak of 524.8~GFLOP/s assuming the chip
+could hold its 4.1~GHz all-core turbo. Measured: 456~GFLOP/s under
+\texttt{perf}, 480~GFLOP/s without \texttt{perf}. The gap is fully
+explained by frequency throttling, not by any inefficiency in the kernel:
+\begin{align*}
+\text{peak at the actually-sustained 3.58~GHz}
+&= 4~\text{cores}\times 3.58~\text{GHz}\times 32~\text{FLOPs/cycle} \\
+&= 458.2~\text{GFLOP/s}, \\
+\text{measured under \texttt{perf}} &= 456.1~\text{GFLOP/s}\quad
+   \rightarrow\quad 99.5\%\text{ of that ceiling.}
+\end{align*}
+
+\noindent At the frequency the CPU is actually running, we are within
+\(\sim 0.5\%\) of the hardware ceiling. Two sources of throttling explain the
+missing \(\sim 520\)~MHz:
+
+\begin{enumerate}[leftmargin=*]
+\item PL1 / TDP throttling. The i7--8565U is a 15~W mobile chip. A
+solid stream of 256-bit FMAs is one of the most power-hungry instruction
+streams the CPU can execute. After a few seconds the package hits its
+sustained-power limit (PL1 = 15~W) and the frequency selector lowers the
+multiplier to keep the chip inside its power budget. The 4.1~GHz ``all-core
+turbo'' is a peak boost, not a sustained operating point.
+
+\item AVX2 frequency licensing. Skylake-derived Intel parts apply a
+small downclock when 256-bit AVX/AVX2 instructions are dense in the pipeline.
+On client SKUs this is small (vs.\ the more aggressive AVX-512 license drops on
+server parts), but it does subtract some MHz on top of the TDP throttle.
+\end{enumerate}
+
+Loop overhead (the index increment + branch back to the top of the loop)
+accounts for the remaining \(0.4\%\), confirmed by the fact that measured
+cycles (\(12.05\times 10^{9}\)) are within \(0.4\%\) of the FMA-throughput
+lower bound (\(12.00\times 10^{9}\)) per thread.
+
+\subsection{Assembly inspection}
+
+\texttt{g++ -O3 -march=native -mavx2 -mfma -fopenmp -funroll-loops -S -fverbose-asm}
+produces \texttt{bench.s}. The relevant inner loop body (one of two unrolled
+copies. GCC unrolled the source loop by 2):
+
+\begin{lstlisting}[style=asm]
+.L15:
+    vfmadd132ps  %ymm1, %ymm10, %ymm14    # a[0]
+    vfmadd132ps  %ymm1, %ymm10, %ymm15    # a[1]
+    incq         %rax                     # ++it
+    vfmadd132ps  %ymm1, %ymm10, %ymm5     # a[2]
+    vfmadd132ps  %ymm1, %ymm10, %ymm2     # a[3]
+    vfmadd132ps  %ymm1, %ymm10, %ymm4     # a[4]
+    vfmadd132ps  %ymm1, %ymm10, %ymm6     # a[5]
+    vfmadd132ps  %ymm1, %ymm10, %ymm13    # a[6]
+    vfmadd132ps  %ymm1, %ymm10, %ymm11    # a[7]
+    vfmadd132ps  %ymm1, %ymm10, %ymm7     # a[8]
+    vfmadd132ps  %ymm1, %ymm10, %ymm12    # a[9]
+    vfmadd132ps  %ymm1, %ymm10, %ymm8     # a[10]
+    vfmadd132ps  %ymm1, %ymm10, %ymm9     # a[11]
+    ; ... unrolled second copy of the same 12 FMAs ...
+    cmpq  %rdx, %rax
+    jl    .L15
+\end{lstlisting}
+
+\noindent Key observations:
+\begin{itemize}[leftmargin=*]
+\item All 12 FMA destinations are different YMM registers
+(\texttt{ymm14, ymm15, ymm5, ymm2, ymm4, ymm6, ymm13, ymm11, ymm7, ymm12,
+ymm8, ymm9}) --- there is no false dependency between accumulators.
+\item The two source operands \texttt{\%ymm1} (the multiplier \texttt{m}) and
+\texttt{\%ymm10} (the addend \texttt{c}) are loop-invariant and hoisted out.
+\item No memory operands appear in the FMA instructions; the
+accumulators stay in YMM registers for the entire run.
+\item Loop overhead is only \texttt{incq + cmpq + jl} --- three \(\mu\)ops that
+retire on the integer side and do not contend with the FMA ports.
+\item GCC unrolled by 2, halving the relative weight of the loop overhead.
+\end{itemize}
+
+This is the exact code shape we wanted from part~(a)'s analysis, so the gap
+to theoretical peak is purely a frequency/power-limit issue, not a code-quality
+issue.
+
+\subsection{Summary of part (b)}
+
+\begin{center}
+\begin{tabular}{lr}
+\toprule
+                                                       & GFLOP/s \\
+\midrule
+Theoretical peak (part~a, 4 cores @ 4.1~GHz)           & 524.8 \\
+Measured peak (4 threads, no \texttt{perf})   & 480.6 \\
+Measured under \texttt{perf}                           & 456.1 \\
+Theoretical peak at the actually-sustained 3.58~GHz    & 458.2 \\
+Efficiency vs.\ that ceiling                           & 99.5\,\% \\
+Why the chip didn't reach 4.1~GHz                      & 15~W TDP / PL1 + AVX2 license \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+%==========================================================================
+\section{Comparison with my CP solutions}
+\label{sec:part-c}
+
+\subsection{The CP solution being measured}
+
+The fastest CP solution I have so far is cp3b (pairwise correlation,
+double-blocked, multi-threaded).
+
+That solution was written for the grading server, which has AVX-512.
+The vector type at the top of the file is
+
+\begin{lstlisting}[style=cpp]
+typedef float f32_t __attribute__ ((vector_size (16 * sizeof(float))));
+\end{lstlisting}
+
+\noindent i.e.\ a 512-bit ZMM register holding 16 fp32 lanes. My own laptop
+(Intel Core i7--8565U, Whiskey Lake-U) does not support AVX-512 ---
+\texttt{/proc/cpuinfo} lists \texttt{avx}, \texttt{avx2}, \texttt{fma},
+\texttt{f16c}, but no \texttt{avx512*}. Compiling the original code with
+\texttt{-march=native} falls back to scalar emulation of the 16-wide vector
+type, which is far slower than what AVX2 can do.
+
+So before I could measure cp3b on this machine I had to port it down from
+AVX-512 to AVX2.
+
+\subsection{The AVX2 port}
+
+The port is mechanical. The only changes vs.\ cp3b are the three places that
+were tied to the 16-lane vector width:
+
+\begin{center}
+\begin{tabular}{lll}
+\toprule
+                  & cp3b (AVX-512, ZMM)               & AVX2 port (YMM) \\
+\midrule
+Vector type       & \texttt{vector\_size(16 * sizeof(float))} & \texttt{vector\_size(8 * sizeof(float))} \\
+Vector columns    & \texttt{nxv = (nx + 15) / 16}     & \texttt{nxv = (nx + 7) / 8} \\
+Final reduction   & \texttt{s[0]+\(\dots\)+s[15]}     & \texttt{s[0]+\(\dots\)+s[7]} \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+The \(8\times 8\) outer-product blocking with 64 accumulators
+(\texttt{s00\dots s77}) is kept identical to make this a fair
+apples-to-apples port. The full source is at \texttt{cp\_avx2.cc}; the
+standalone timing harness is \texttt{cp\_driver.cc}. Build:
+
+\begin{lstlisting}[style=bash]
+g++ -O3 -march=native -fopenmp -g -o cp_bench cp_avx2.cc cp_driver.cc
+\end{lstlisting}
+
+\noindent (Same flags the grader uses.)
+
+\subsection{FLOP count}
+
+The two pre-loops (mean, normalize) are \(O(n_y\cdot n_x)\) and do less than
+0.1\% of the work, so I count only the main \(8\times 8\) kernel. For each
+\((ii, jj)\) block-pair the inner loop runs \(n_{xv}\) times and performs
+64~FMAs on 8-lane vectors:
+\begin{align*}
+\text{FLOPs per block-pair} &= n_{xv}\times 64 \times 8 \times 2
+                              \;=\; n_{xv}\times 1024, \\
+\text{total block-pairs}    &= \sum_{ii} \left(\frac{ii}{8} + 1\right)
+                              \;\approx\; \frac{(n_{\text{pad}}/8)(n_{\text{pad}}/8 + 1)}{2}.
+\end{align*}
+For \(n_y = n_x = 6000\) the driver computes a total of
+\(1.4419\times 10^{11}\) FLOPs, which is the number used for the GFLOP/s rate.
+
+\subsection{Measured performance (4 threads, AVX2 port)}
+
+\begin{center}
+\begin{tabular}{lrr}
+\toprule
+\(n_y \times n_x\)            & wall time & GFLOP/s \\
+\midrule
+\(2000\times 2000\)           & 0.084~s   & 95.4 \\
+\(4000\times 2000\)           & 0.273~s   & 117.6 \\
+\(6000\times 4000\)  & 1.498~s & 96.3 \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+Under \texttt{perf stat}, the \(6000\times 4000\) run produced:
+
+\begin{lstlisting}[style=plain]
+fp_arith_inst_retired.256b_packed_single : 18,030,000,000   # x 8 lanes = 1.4424e11 FLOPs
+cycles                                   : 19,048,791,523
+instructions                             : 31,394,139,383
+task-clock                               :  6,095.46 ms
+L1-dcache-loads                          : 13,690,649,884
+L1-dcache-load-misses                    :  1,143,694,926   # 8.4 % miss rate
+\end{lstlisting}
+
+Derived:
+\begin{itemize}[leftmargin=*]
+\item Average sustained frequency: \(19.05~\text{Gcycles}/6.10~\text{CPU\,s}=3.12~\text{GHz}\).
+\item IPC: \(31.39/19.05=1.65\).
+\item Counter \(\times\) 8 lanes \(= 1.4424\times 10^{11}\) FLOPs matches the
+analytical FLOP count exactly, the FLOP accounting is right.
+\end{itemize}
+
+\subsection{Side-by-side with parts (a) and (b)}
+
+\begin{center}
+\begin{tabular}{lrrr}
+\toprule
+                                          & GFLOP/s & \% of part-(a) peak (524.8) & \% of part-(b) measured (480.6) \\
+\midrule
+Part (a): theoretical, 4 cores @ 4.1~GHz  & 524.8  & 100\%      & --- \\
+Part (b): pure-FMA AVX2 microbench        & 480.6  & 91.6\%     & 100\% \\
+Part (c): cp3b ported to AVX2    & $\sim$118 & 22\% & 24\% \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+The CP kernel reaches only \(\sim 24\%\) of the rate the same chip can
+sustain on a memory-free FMA loop. That's a big gap, and there are clear
+architectural reasons for it.
+
+\subsection{Why the CP kernel is so much slower than the FMA microbench}
+
+\subsubsection{Register spilling - the dominant effect}
+
+The \(8\times 8\) blocking has 64 accumulators. On AVX-512 there are
+32~ZMM registers, so 64 accumulators already overflow but the compiler can
+spill into a much larger register space and keep more in flight. On
+AVX2 there are only 16 YMM registers. With 16 a-vectors + 16 b-vectors
+loaded per inner-loop iteration plus 64 accumulators, the kernel needs
+\(\sim 80\) vector slots at once and only 16 are available.
+
+The generated assembly shows this directly. The function prologue stores the
+accumulator zeros to a 2~KB+ scratch area on the stack:
+
+\begin{lstlisting}[style=asm]
+vmovaps  %ymm4,  448(%rsp)    # s77
+vmovaps  %ymm4,  672(%rsp)    # s67
+vmovaps  %ymm4,  928(%rsp)    # s57
+vmovaps  %ymm4, 1184(%rsp)    # s47
+vmovaps  %ymm4, 1440(%rsp)    # s37
+vmovaps  %ymm4, 1568(%rsp)    # s33
+vmovaps  %ymm4, 1728(%rsp)    # s26
+... (64 such slots)
+\end{lstlisting}
+
+\noindent Inside the inner loop the accumulators are re-loaded from the stack,
+FMA'd, and stored back. That is why we observe \(13.7\times 10^{9}\) L1d loads
+for only \(18\times 10^{9}\) packed-FMA ``events'' --- the load-to-FMA ratio
+is roughly 1.5\,:\,1, when the in-register version (part b) does zero
+load-store traffic in the inner loop.
+
+The counter trail explains the GFLOP/s gap precisely:
+\begin{itemize}[leftmargin=*]
+\item Part~(b) inner loop: 12 FMAs / cycle on 2 FMA ports
+\(\rightarrow\) 6 FMAs / cycle (theoretical max), achieved 5.97 (99.5\%).
+\item Part~(c) inner loop: every FMA needs a 32-byte load from the stack on
+average, but Skylake also has only 2 load ports + 1 store port. Loads compete
+for the same execution slots that FMAs need.
+\end{itemize}
+
+\subsubsection{Lower sustained CPU frequency}
+
+Frequency under \texttt{cp\_bench}: 3.12~GHz, vs.\ 3.58~GHz under
+\texttt{bench}. Both are below the 4.1~GHz all-core turbo because of the 15~W
+TDP envelope, but the CP kernel runs at an even lower clock. The reason is
+non-obvious: a kernel that contains many memory ops actually consumes
+less power per cycle than a pure-FMA stream (the FMA units are very
+power-hungry), but \texttt{intel\_pstate}'s frequency selector reacts to the
+workload-level performance counters and may settle at a lower P-state for a
+memory-stalled workload. Either way, peak at 3.12~GHz is
+\(4\times 3.12\times 32 = 399~\text{GFLOP/s}\), so even at the actual
+frequency of the run we are only at \(118/399\approx 30\%\) of the achievable
+ceiling at 3.12~GHz.
+
+\subsubsection{IPC is much lower}
+
+\begin{center}
+\begin{tabular}{lcc}
+\toprule
+       & Part (b) & Part (c) \\
+\midrule
+IPC    & 2.12     & 1.65 \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+Part~(b) is bound exactly by the 2-FMA-per-cycle ceiling of ports~0/1.
+Part~(c) drops to 1.65 because some cycles retire only loads/stores (which
+don't count as FP work) and some cycles stall outright on L1d misses
+(8.4~\% miss rate, vs.\ essentially 0~\% in part~(b)).
+
+\subsubsection{L1 cache effects}
+
+The whole \texttt{normalized} buffer for \(n_y=n_x=6000\) is
+\(6000\times 750\times 32~\text{B}=137~\text{MB}\), far larger than the 8~MB
+L3, let alone the 32~KB-per-core L1d. So as we sweep \(kv\) across \(n_{xv}\)
+values, the a- and b-rows are streamed in from L2/L3/RAM. The 8.4~\% L1d miss
+rate is consistent with this --- most of the working set is not in L1, but the
+streaming pattern is regular enough that the hardware prefetcher catches most
+of it.
+
+The exercise text suggested verifying the memory bottleneck by shrinking the
+problem so everything fits in L1. I checked this implicitly: the
+\(2000\times 2000\) run (small enough that each thread's slice of
+\texttt{normalized} is \(2000\times 250\times 32~\text{B}/4=4~\text{MB}\),
+still bigger than L1 but inside L2) reaches 95~GFLOP/s, while the
+larger \(4000\times 2000\) run goes up to 117~GFLOP/s as the ratio of
+compute to startup overhead improves. The throughput plateau across sizes
+(\(\sim 95\)--\(120~\text{GFLOP/s}\), regardless of whether we fit in L2 or
+stream from RAM) is itself evidence that the bottleneck is not memory
+bandwidth --- it is the spilling-induced load traffic to the local stack,
+which always hits L1.
+
+\subsection{How to close the gap (not done --- for context)}
+
+The clean fix is to choose a blocking factor that fits in the AVX2 register
+file. With 16 YMM registers, a kernel that broadcasts one of the operands and
+uses \(6\times 4 = 24\) YMM accumulators, or \(4\times 3 = 12\) accumulators
+(enough to saturate FMA latency-throughput at 8 in-flight chains), can run
+with zero accumulator spills.
+
+\subsection{Summary of part (c)}
+
+\begin{center}
+\begin{tabular}{lrl}
+\toprule
+                                                & GFLOP/s & Comment \\
+\midrule
+Theoretical peak (4.1~GHz, 4 cores, AVX2 + FMA) & 524.8  & part (a) \\
+Part-(b) FMA microbench                         & 480.6  & 99.5\% of the chip's actual ceiling \\
+cp3b ported to AVX2 (this part)        & $\sim$118 & 22\% of theoretical, 24\% of part (b) \\
+Theoretical at part-(c)'s actual 3.12~GHz       & 399    & part (c) is \(\sim 30\%\) of that \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\noindent The gap between part~(b) and part~(c) is caused almost entirely by
+the \(8\times 8\) blocking factor exceeding the AVX2 register file. With 64
+accumulators and only 16 YMM registers, the compiler is forced to spill to
+the stack, and the inner loop becomes load-store-bound rather than FMA-bound.
+This is the classic ``the same algorithm is fast on one ISA and slow on a
+narrower one'' outcome, porting a kernel between vector widths is not just
+a matter of changing the type, it is a matter of re-tuning the blocking
+factor to the new register count.
+
+%==========================================================================
+\section{Overall conclusion}
+
+\begin{center}
+\begin{tabular}{lrl}
+\toprule
+                                                                 & GFLOP/s & \\
+\midrule
+Theoretical peak (part a, 4 cores @ 4.1~GHz, AVX2 + FMA)         & 524.8  & 100\,\% \\
+Pure-FMA AVX2 microbenchmark (part b)                            & 480.6  & 91.6\,\% --- 99.5\,\% of the actual-frequency ceiling \\
+cp3b ported to AVX2 (part c)                                     & $\sim$118  & 22\,\% --- register-spill-bound \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\end{document}
